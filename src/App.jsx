@@ -4,6 +4,7 @@ const ACCENTS = {
   "UOB Preferred Visa": "#3B82F6",
   "DBS Woman's World": "#EF4444",
   "Maybank XL Cashback": "#22C55E",
+  "Maybank XL": "#22C55E",
   "UOB Evol": "#60A5FA",
   "Citibank Cashback+": "#F97316",
 };
@@ -78,6 +79,13 @@ export default function Dashboard() {
     .map(([name, v]) => ({ name, value: v[view] }))
     .filter((c) => c.value > 0)
     .sort((a, b) => b.value - a.value);
+  const guide = data?.guide || [];
+  const guideRows = guide.filter((g) => g.kind !== "note");
+  const guideNotes = guide.filter((g) => g.kind === "note");
+  const accentFor = (name) => {
+    const k = Object.keys(ACCENTS).find((n) => name && name.indexOf(n) === 0);
+    return k ? ACCENTS[k] : name && name.indexOf("Maybank") === 0 ? "#22C55E" : name && name.indexOf("No card") === 0 ? "#888" : "#A78BFA";
+  };
   const catTotal = cats.reduce((s, c) => s + c.value, 0);
 
   return (
@@ -123,7 +131,7 @@ export default function Dashboard() {
         )}
 
         <div style={{ display: "flex", gap: 3, marginBottom: 16, background: "rgba(255,255,255,0.04)", borderRadius: 12, padding: 3 }}>
-          {[["cards", "Cards"], ["bills", "Bills"], ["spending", "Spending"], ["recent", "Recent"]].map(([id, label]) => (
+          {[["cards", "Cards"], ["guide", "Guide"], ["bills", "Bills"], ["spending", "Spending"], ["recent", "Recent"]].map(([id, label]) => (
             <button key={id} onClick={() => setTab(id)} style={{ flex: 1, padding: "8px 0", borderRadius: 9, fontSize: 13, fontWeight: 500, border: "none", background: tab === id ? "rgba(255,255,255,0.1)" : "transparent", color: tab === id ? "#fff" : "#666" }}>{label}</button>
           ))}
         </div>
@@ -194,6 +202,44 @@ export default function Dashboard() {
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {tab === "guide" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={tiny}>Which card for which spend. Edit the Guide tab in your sheet and this updates. Bars are live.</div>
+            {guideRows.length === 0 && <div style={{ ...tiny, textAlign: "center", padding: 24 }}>No guide yet. Run setupFresh once.</div>}
+            {guideRows.map((g, i) => {
+              const accent = accentFor(g.card);
+              const lv = g.live;
+              const full = lv && lv.remaining <= 0;
+              return (
+                <div key={i} style={{ ...box, padding: "13px 14px", position: "relative", overflow: "hidden" }}>
+                  <div style={{ position: "absolute", top: 0, bottom: 0, left: 0, width: 3, background: accent }} />
+                  <div style={{ ...tiny, marginBottom: 3 }}>{g.spend}</div>
+                  <div style={{ ...row, marginBottom: 4 }}>
+                    <span style={{ fontSize: 15, fontWeight: 600, color: accent }}>{g.card}</span>
+                    {g.miles && <span style={{ fontSize: 12, color: "#22C55E", fontWeight: 600 }}>{g.miles}</span>}
+                  </div>
+                  {g.notes && <div style={{ fontSize: 12, color: "#999", marginBottom: lv ? 8 : 0 }}>{g.notes}</div>}
+                  {lv && (
+                    <div>
+                      <div style={{ ...row, marginBottom: 4 }}>
+                        <span style={tiny}>{lv.label}</span>
+                        <span style={{ fontSize: 11, color: full ? "#EF4444" : "#888" }}>{fmt(lv.used)} / {fmt(lv.cap)} {full ? "· full" : `· ${fmt(lv.remaining)} left`}</span>
+                      </div>
+                      <Bar pct={(lv.used / lv.cap) * 100} color={full ? "#EF4444" : accent} />
+                    </div>
+                  )}
+                  {full && g.thenCard && (
+                    <div style={{ fontSize: 12, color: "#F97316", marginTop: 8 }}>
+                      ➜ Cap full: use {g.thenCard}{g.thenLive ? ` (${fmt(Math.max(0, g.thenLive.remaining))} left)` : ""}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {guideNotes.map((n, i) => <div key={"n" + i} style={{ ...tiny, lineHeight: 1.5 }}>• {n.spend}</div>)}
           </div>
         )}
 
