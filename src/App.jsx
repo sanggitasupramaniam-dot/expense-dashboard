@@ -1,593 +1,266 @@
 import { useState, useEffect, useCallback } from "react";
 
-// ─── CONFIG — your personal setup ────────────────────────────────────────────
-const SHEET_WEBAPP_URL = "/api/proxy";
-
-const FIXED_EXPENSES = [
-  { name: "Apple iCloud",         amount: 14.12, card: "UOB EVOL",          category: "Gym/Telco/Streaming" },
-  { name: "AIA Investment",       amount: 600,   card: "Citibank Cashback+", category: "Other" },
-];
-
-// Billing cycles: cycle ENDS on statementDay, so it STARTS on statementDay+1 of prev month
-const CARDS = {
-  "UOB EVOL": {
-    accent: "#3B82F6", accentDim: "rgba(59,130,246,0.15)", accentBorder: "rgba(59,130,246,0.3)",
-    statementDay: 12,   // cycle: 13th → 12th
-    dueDay: 2,          // due 2nd of month after statement
-    minSpend: 800, cap: 80,
-    cashbackRules: [
-      { label: "Online & Mobile Contactless", rate: 0.10, categories: ["Shopping","Grab/Gojek/Tada","Gym/Telco/Streaming","Food Delivery"] },
-      { label: "Everything else", rate: 0.003, categories: ["*"] },
-    ],
-    tip: "⚡ Need $800/cycle to unlock 10%",
-    strategy: "Use for all tap-to-pay & online SGD spend. iCloud ($14.12) already counts. Hit $800 to unlock 10% on everything contactless.",
-  },
-  "Citibank Cashback+": {
-    accent: "#F97316", accentDim: "rgba(249,115,22,0.15)", accentBorder: "rgba(249,115,22,0.3)",
-    statementDay: 19,   // cycle: 20th → 19th
-    dueDay: 13,
-    minSpend: 0, cap: null,
-    cashbackRules: [
-      { label: "All spend — unlimited", rate: 0.016, categories: ["*"] },
-    ],
-    tip: "✓ Unlimited 1.6% — no cap, no min spend",
-    strategy: "Your Grab/Gojek/Tada card. AIA premium ($600) earns 1.6% = $9.60/month. Perfect fallback once other caps hit.",
-  },
-  "Maybank XL": {
-    accent: "#22C55E", accentDim: "rgba(34,197,94,0.15)", accentBorder: "rgba(34,197,94,0.3)",
-    statementDay: 25,   // cycle: 26th → 25th
-    dueDay: 15,
-    minSpend: 500, cap: 80,
-    cashbackRules: [
-      { label: "Dine, Shop, Travel & Play", rate: 0.05, categories: ["Dining","Shopping","Entertainment","Food Delivery","Transport"] },
-      { label: "Everything else", rate: 0.002, categories: ["*"] },
-    ],
-    tip: "🍜 5% on dining & shopping up to $80/cycle",
-    strategy: "Best for dining, food delivery, shopping & entertainment. Hit $500/cycle to unlock 5%. Switch to Citi once $80 cap is reached.",
-  },
+const ACCENTS = {
+  "UOB Preferred Visa": "#3B82F6",
+  "DBS Woman's World": "#EF4444",
+  "Maybank XL Cashback": "#22C55E",
+  "UOB Evol": "#60A5FA",
+  "Citibank Cashback+": "#F97316",
+};
+const CAT_ICONS = {
+  Dining: "🍜", Transport: "🚇", Travel: "✈️", Shopping: "🛍️", Groceries: "🛒", Entertainment: "🎬",
+  "Subscriptions & Memberships": "📱", "Insurance/Investments": "🛡️", Other: "💳", Uncategorised: "❓",
 };
 
-// ─── BILLING CYCLE HELPERS ───────────────────────────────────────────────────
-function getCycleForCard(cardName, referenceDate = new Date()) {
-  const ref = new Date(referenceDate);
-  const cardDef = CARDS[cardName];
+const fmt = (n) => "$" + (Number(n) || 0).toLocaleString("en-SG", { maximumFractionDigits: 0 });
+const fmt2 = (n) => "$" + (Number(n) || 0).toLocaleString("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const shortDate = (s) => (s ? new Date(s + "T00:00:00").toLocaleDateString("en-SG", { day: "numeric", month: "short" }) : "");
+const dueColor = (d) => (d < 0 ? "#EF4444" : d <= 3 ? "#EF4444" : d <= 7 ? "#F97316" : "#888");
+const dueText = (d) => (d < 0 ? `${-d}d overdue` : d === 0 ? "due today" : `due in ${d}d`);
 
-  // Unknown card (Cash, PayLah, ShopBack, Unspecified, etc.) — use calendar month
-  if (!cardDef) {
-    const cycleStart = new Date(ref.getFullYear(), ref.getMonth(), 1);
-    const cycleEnd   = new Date(ref.getFullYear(), ref.getMonth() + 1, 0);
-    const dueDate    = cycleEnd;
-    const totalDays  = Math.ceil((cycleEnd - cycleStart) / (1000 * 60 * 60 * 24)) + 1;
-    const daysLeft   = Math.ceil((cycleEnd - ref) / (1000 * 60 * 60 * 24));
-    const daysIn     = totalDays - daysLeft;
-    const progress   = Math.min(Math.max(daysIn / totalDays, 0), 1);
-    return { cycleStart, cycleEnd, dueDate, daysLeft, totalDays, daysIn, progress };
-  }
+const box = { background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 18, padding: 16 };
+const row = { display: "flex", justifyContent: "space-between", alignItems: "center" };
+const tiny = { fontSize: 11, color: "#666" };
 
-  const { statementDay, dueDay } = cardDef;
-  const day = ref.getDate();
-  const month = ref.getMonth();
-  const year = ref.getFullYear();
-
-  // Cycle ends on statementDay. If today > statementDay, current cycle end is this month's statementDay.
-  // If today <= statementDay, current cycle end is last month's statementDay.
-  let cycleEndMonth, cycleEndYear;
-  if (day <= statementDay) {
-    cycleEndMonth = month;
-    cycleEndYear = year;
-  } else {
-    cycleEndMonth = month + 1;
-    cycleEndYear = year;
-    if (cycleEndMonth > 11) { cycleEndMonth = 0; cycleEndYear++; }
-  }
-
-  const cycleEnd = new Date(cycleEndYear, cycleEndMonth, statementDay);
-  const cycleStart = new Date(cycleEndYear, cycleEndMonth - 1, statementDay + 1);
-  if (cycleStart.getMonth() !== (cycleEndMonth - 1 + 12) % 12) {
-    cycleStart.setDate(1);
-    cycleStart.setMonth(cycleEndMonth);
-  }
-
-  // Due date is dueDay of month after statement
-  const dueDate = new Date(cycleEndYear, cycleEndMonth + 1, dueDay);
-
-  const daysLeft = Math.ceil((cycleEnd - ref) / (1000 * 60 * 60 * 24));
-  const totalDays = Math.ceil((cycleEnd - cycleStart) / (1000 * 60 * 60 * 24));
-  const daysIn = totalDays - daysLeft;
-  const progress = Math.min(Math.max(daysIn / totalDays, 0), 1);
-
-  return { cycleStart, cycleEnd, dueDate, daysLeft, totalDays, daysIn, progress };
+function Bar({ pct, color }) {
+  return (
+    <div style={{ height: 6, background: "rgba(255,255,255,0.06)", borderRadius: 99, overflow: "hidden" }}>
+      <div style={{ height: "100%", width: `${Math.min(100, Math.max(0, pct))}%`, background: color, borderRadius: 99, transition: "width .5s" }} />
+    </div>
+  );
 }
 
-function isInCycle(dateStr, cycleStart, cycleEnd) {
-  const d = new Date(dateStr);
-  return d >= cycleStart && d <= cycleEnd;
-}
-
-function fmtDate(d) {
-  return d.toLocaleDateString("en-SG", { day: "numeric", month: "short" });
-}
-
-function calcCashback(card, amount, category) {
-  const rules = CARDS[card]?.cashbackRules || [];
-  for (const rule of rules) {
-    if (rule.categories.includes("*") || rule.categories.includes(category)) {
-      return amount * rule.rate;
-    }
-  }
-  return amount * 0.003;
-}
-
-function getCardRecommendation(cardTotals, category) {
-  const scores = Object.entries(CARDS).map(([card, def]) => {
-    const capReached = def.cap && (cardTotals[card]?.cashback || 0) >= def.cap;
-    let rate = 0.003;
-    for (const r of def.cashbackRules) {
-      if (r.categories.includes("*") || r.categories.includes(category)) { rate = r.rate; break; }
-    }
-    return { card, rate, capReached };
-  });
-  scores.sort((a, b) => {
-    if (a.capReached && !b.capReached) return 1;
-    if (!a.capReached && b.capReached) return -1;
-    return b.rate - a.rate;
-  });
-  return scores[0];
-}
-
-const CATEGORIES = [
-  ["Grab/Gojek/Tada","🚗"],["Food Delivery","🛵"],["Dining","🍜"],
-  ["Groceries","🛒"],["Shopping","🛍️"],["Entertainment","🎬"],
-  ["Transport","🚇"],["Gym/Telco/Streaming","📱"],["Other","💳"],
-];
-
-const BREAKDOWN_CATEGORIES = [...CATEGORIES, ["Needs Review","❓"]];
-
-const SAMPLE_DATA = [
-  { date: "2026-05-17", amount: "32",  category: "Grab/Gojek/Tada", card: "Citibank Cashback+", notes: "" },
-  { date: "2026-05-17", amount: "18.50",category: "Dining",         card: "Maybank XL",         notes: "lunch" },
-  { date: "2026-05-18", amount: "65",  category: "Shopping",        card: "UOB EVOL",           notes: "" },
-  { date: "2026-05-18", amount: "12.90",category: "Food Delivery",  card: "Maybank XL",         notes: "" },
-  { date: "2026-05-20", amount: "120", category: "Shopping",        card: "UOB EVOL",           notes: "Shopee" },
-  { date: "2026-05-21", amount: "45",  category: "Dining",          card: "Maybank XL",         notes: "dinner" },
-  { date: "2026-05-22", amount: "8",   category: "Transport",       card: "Citibank Cashback+", notes: "" },
-];
-
-// ─── COMPONENT ────────────────────────────────────────────────────────────────
 export default function Dashboard() {
-  const [expenses, setExpenses]     = useState([]);
-  const [loading, setLoading]       = useState(true);
-  const [lastUpdated, setLastUpdated] = useState(null);
-  const [activeTab, setActiveTab]   = useState("overview");
-  const [refreshing, setRefreshing] = useState(false);
-  const now = new Date();
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [tab, setTab] = useState("cards");
+  const [view, setView] = useState("full");
+  const [loading, setLoading] = useState(false);
 
-  const fetchExpenses = useCallback(async () => {
-    setRefreshing(true);
+  const load = useCallback(async () => {
+    setLoading(true);
     try {
-      const res  = await fetch(`/api/proxy`);
-      const data = await res.json();
-      setExpenses(data.rows || []);
-    } catch {
-      setExpenses(SAMPLE_DATA);
+      const res = await fetch("/api/proxy?action=status");
+      const json = await res.json();
+      if (json.error) throw new Error(json.error);
+      setData(json);
+      setError("");
+    } catch (e) {
+      setError(e.message || "Could not load");
     }
-    setLastUpdated(new Date());
-    setRefreshing(false);
     setLoading(false);
   }, []);
 
   useEffect(() => {
-    fetchExpenses();
-    const t = setInterval(fetchExpenses, 60000);
+    load();
+    const t = setInterval(load, 60000);
     return () => clearInterval(t);
-  }, [fetchExpenses]);
+  }, [load]);
 
-  // Build per-card totals based on each card's own billing cycle
-  const cardData = {};
-  for (const cardName of Object.keys(CARDS)) {
-    const cycle   = getCycleForCard(cardName, now);
-    const def     = CARDS[cardName];
-    let cardSpend = 0, personalSpend = 0, cashback = 0, items = [];
-
-    // Fixed expenses (charged once per cycle, never split)
-    for (const f of FIXED_EXPENSES) {
-      if (f.card === cardName) {
-        cardSpend     += f.amount;
-        personalSpend += f.amount;
-        cashback      += calcCashback(cardName, f.amount, f.category);
-        items.push({ ...f, fixed: true });
-      }
+  const togglePaid = async (bill) => {
+    const nowPaid = !bill.paid;
+    // update the screen straight away, then tell the sheet
+    setData((d) => d && { ...d, bills: d.bills.map((b) => (b.id === bill.id ? { ...b, paid: nowPaid, paidOn: nowPaid ? d.today : "" } : b)) });
+    try {
+      const res = await fetch(`/api/proxy?action=markpaid&id=${encodeURIComponent(bill.id)}&paid=${nowPaid ? 1 : 0}`);
+      const json = await res.json();
+      if (json.error) throw new Error(json.error);
+    } catch (e) {
+      setError("Could not save the tick: " + e.message);
     }
-    // Variable expenses within this cycle
-    for (const e of expenses) {
-      if (e.card === cardName && isInCycle(e.date, cycle.cycleStart, cycle.cycleEnd)) {
-        const amt = parseFloat(e.amount) || 0;
-        const shareRaw = parseFloat(e.personalShare);
-        const share = isNaN(shareRaw) || shareRaw <= 0 ? amt : shareRaw;
-        cardSpend     += amt;       // what the bank charges (drives cashback & min-spend)
-        personalSpend += share;     // your actual share (drives budget totals)
-        cashback      += calcCashback(cardName, amt, e.category);
-        items.push(e);
-      }
-    }
-
-    const capReached  = def.cap && cashback >= def.cap;
-    const minMet      = !def.minSpend || cardSpend >= def.minSpend;
-    const cashbackPct = def.cap ? Math.min((cashback / def.cap) * 100, 100) : null;
-    const spendPct    = def.minSpend ? Math.min((cardSpend / def.minSpend) * 100, 100) : null;
-
-    cardData[cardName] = { ...cycle, total: cardSpend, cardSpend, personalSpend, cashback, items, capReached, minMet, cashbackPct, spendPct };
-  }
-
-  const totalSpend    = Object.values(cardData).reduce((s, c) => s + c.personalSpend, 0);
-  const totalCashback = Object.values(cardData).reduce((s, c) => s + c.cashback, 0);
-
-  const s = { // shared styles
-    card: { background:"rgba(255,255,255,0.03)", border:"1px solid rgba(255,255,255,0.08)", borderRadius:20, padding:"18px 18px", position:"relative", overflow:"hidden" },
-    label: { fontSize:11, color:"#555", textTransform:"uppercase", letterSpacing:"0.1em" },
-    row: { display:"flex", justifyContent:"space-between", alignItems:"center" },
+    load();
   };
 
+  const cards = data?.cards || [];
+  const bills = data?.bills || [];
+  const urgent = bills.filter((b) => !b.paid && b.daysToDue <= 7);
+  const cats = Object.entries(data?.categories || {})
+    .map(([name, v]) => ({ name, value: v[view] }))
+    .filter((c) => c.value > 0)
+    .sort((a, b) => b.value - a.value);
+  const catTotal = cats.reduce((s, c) => s + c.value, 0);
+
   return (
-    <div style={{ minHeight:"100vh", background:"#080810", fontFamily:"'DM Sans','SF Pro Display',-apple-system,sans-serif", color:"#F0F0F0" }}>
-      <div style={{ position:"fixed", inset:0, zIndex:0, background:"radial-gradient(ellipse at 10% 0%, rgba(59,130,246,0.07) 0%, transparent 50%), radial-gradient(ellipse at 90% 100%, rgba(34,197,94,0.05) 0%, transparent 50%)", pointerEvents:"none" }} />
-
-      <div style={{ position:"relative", zIndex:1, maxWidth:460, margin:"0 auto", padding:"20px 14px 90px" }}>
-
-        {/* ── HEADER ── */}
-        <div style={{ ...s.row, marginBottom:20 }}>
+    <div style={{ minHeight: "100vh", background: "#080810", color: "#F0F0F0", fontFamily: "'DM Sans','SF Pro Display',-apple-system,sans-serif" }}>
+      <div style={{ maxWidth: 460, margin: "0 auto", padding: "20px 14px 60px" }}>
+        <div style={{ ...row, marginBottom: 16 }}>
           <div>
-            <div style={{ fontSize:11, letterSpacing:"0.15em", color:"#555", textTransform:"uppercase" }}>Cashback Tracker</div>
-            <div style={{ fontSize:22, fontWeight:700, letterSpacing:"-0.02em", marginTop:2 }}>
-              {now.toLocaleDateString("en-SG",{day:"numeric",month:"long",year:"numeric"})}
+            <div style={{ fontSize: 11, letterSpacing: "0.15em", color: "#555", textTransform: "uppercase" }}>Spend, rewards & bills</div>
+            <div style={{ fontSize: 22, fontWeight: 700 }}>
+              {data ? new Date(data.today + "T00:00:00").toLocaleDateString("en-SG", { day: "numeric", month: "long", year: "numeric" }) : "Loading…"}
             </div>
           </div>
-          <button onClick={fetchExpenses} style={{ background:"rgba(255,255,255,0.06)", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:"7px 13px", color:"#888", fontSize:12, cursor:"pointer" }}>
-            {refreshing ? "⟳" : "↻"} Sync
+          <button onClick={load} style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, padding: "7px 13px", color: "#aaa", fontSize: 12 }}>
+            {loading ? "⟳" : "↻"} Sync
           </button>
         </div>
 
-        {/* ── SUMMARY STRIP ── */}
-        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:20 }}>
-          <div style={{ background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:16, padding:"14px 16px" }}>
-            <div style={s.label}>Total Spend</div>
-            <div style={{ fontSize:26, fontWeight:700, marginTop:4 }}>${totalSpend.toFixed(0)}</div>
-            <div style={{ fontSize:11, color:"#444", marginTop:2 }}>across active cycles</div>
-          </div>
-          <div style={{ background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:16, padding:"14px 16px" }}>
-            <div style={s.label}>Cashback Earned</div>
-            <div style={{ fontSize:26, fontWeight:700, marginTop:4, color:"#22C55E" }}>${totalCashback.toFixed(2)}</div>
-            <div style={{ fontSize:11, color:"#444", marginTop:2 }}>this cycle period</div>
-          </div>
-        </div>
+        {error && <div style={{ ...box, borderColor: "rgba(239,68,68,0.4)", color: "#F87171", fontSize: 13, marginBottom: 12 }}>{error}</div>}
 
-        {/* ── TABS ── */}
-        <div style={{ display:"flex", gap:3, marginBottom:18, background:"rgba(255,255,255,0.04)", borderRadius:12, padding:3 }}>
-          {[["overview","Overview"],["strategy","Best Card"],["cycles","Cycles & Dues"],["breakdown","Breakdown"],["transactions","Transactions"]].map(([id,label]) => (
-            <button key={id} onClick={() => setActiveTab(id)} style={{
-              flex:1, padding:"7px 0", borderRadius:9, fontSize:12, fontWeight:500, cursor:"pointer",
-              background: activeTab===id ? "rgba(255,255,255,0.1)" : "transparent",
-              color: activeTab===id ? "#fff" : "#555", border:"none",
-            }}>{label}</button>
+        {urgent.length > 0 && (
+          <div style={{ ...box, borderColor: "rgba(239,68,68,0.35)", marginBottom: 12 }}>
+            <div style={{ fontSize: 12, color: "#F87171", marginBottom: 6 }}>💳 Bills to pay</div>
+            {urgent.map((b) => (
+              <div key={b.id} style={{ ...row, fontSize: 13, marginBottom: 2 }}>
+                <span>{b.card}</span>
+                <span style={{ color: dueColor(b.daysToDue) }}>{shortDate(b.dueDate)} · {dueText(b.daysToDue)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {data && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 16 }}>
+            <div style={box}><div style={tiny}>THIS MONTH (CARD)</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{fmt(data.totals.full)}</div></div>
+            <div style={box}><div style={tiny}>THIS MONTH (MY SHARE)</div><div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{fmt(data.totals.share)}</div></div>
+          </div>
+        )}
+
+        {data?.uncategorised > 0 && (
+          <div style={{ ...box, borderColor: "rgba(249,115,22,0.35)", fontSize: 13, color: "#FDBA74", marginBottom: 12 }}>
+            ❓ {data.uncategorised} spend{data.uncategorised > 1 ? "s" : ""} still need a category
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: 3, marginBottom: 16, background: "rgba(255,255,255,0.04)", borderRadius: 12, padding: 3 }}>
+          {[["cards", "Cards"], ["bills", "Bills"], ["spending", "Spending"], ["recent", "Recent"]].map(([id, label]) => (
+            <button key={id} onClick={() => setTab(id)} style={{ flex: 1, padding: "8px 0", borderRadius: 9, fontSize: 13, fontWeight: 500, border: "none", background: tab === id ? "rgba(255,255,255,0.1)" : "transparent", color: tab === id ? "#fff" : "#666" }}>{label}</button>
           ))}
         </div>
 
-        {/* ── OVERVIEW TAB ── */}
-        {activeTab === "overview" && (
-          <div style={{ display:"flex", flexDirection:"column", gap:12 }}>
-            {Object.entries(cardData).map(([cardName, data]) => {
-              const def = CARDS[cardName];
+        {tab === "cards" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {cards.map((c) => {
+              const accent = ACCENTS[c.name] || "#888";
+              const nb = c.nextBill;
               return (
-                <div key={cardName} style={{ ...s.card, borderColor: data.capReached ? "rgba(239,68,68,0.35)" : "rgba(255,255,255,0.08)" }}>
-                  <div style={{ position:"absolute", top:0, left:0, right:0, height:3, background:def.accent, borderRadius:"20px 20px 0 0" }} />
-
-                  {/* Card header */}
-                  <div style={{ ...s.row, marginBottom:14 }}>
+                <div key={c.name} style={{ ...box, position: "relative", overflow: "hidden", opacity: c.winddown ? 0.85 : 1 }}>
+                  <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: accent }} />
+                  <div style={{ ...row, marginBottom: c.winddown ? 6 : 10 }}>
                     <div>
-                      <div style={{ fontSize:15, fontWeight:600 }}>{cardName}</div>
-                      <div style={{ fontSize:11, color:"#555", marginTop:2 }}>{def.tip}</div>
-                    </div>
-                    <div style={{ textAlign:"right" }}>
-                      <div style={{ fontSize:22, fontWeight:700, color:"#22C55E" }}>${data.cashback.toFixed(2)}</div>
-                      <div style={{ fontSize:11, color:"#444" }}>cashback</div>
-                    </div>
-                  </div>
-
-                  {/* Cycle timeline bar */}
-                  <div style={{ marginBottom:12 }}>
-                    <div style={{ ...s.row, marginBottom:5 }}>
-                      <span style={{ fontSize:11, color:"#555" }}>{fmtDate(data.cycleStart)} → {fmtDate(data.cycleEnd)}</span>
-                      <span style={{ fontSize:11, color: data.daysLeft <= 3 ? "#EF4444" : data.daysLeft <= 7 ? "#F97316" : "#555" }}>
-                        {data.daysLeft}d left {data.daysLeft <= 3 ? "⚠️" : ""}
-                      </span>
-                    </div>
-                    <div style={{ height:4, background:"rgba(255,255,255,0.06)", borderRadius:99, overflow:"hidden" }}>
-                      <div style={{ height:"100%", width:`${data.progress*100}%`, background:`linear-gradient(90deg, ${def.accent}88, ${def.accent})`, borderRadius:99, transition:"width 0.6s" }} />
-                    </div>
-                  </div>
-
-                  {/* Total spend */}
-                  <div style={{ ...s.row, marginBottom:10 }}>
-                    <span style={{ fontSize:13, color:"#666" }}>Cycle spend (your share)</span>
-                    <span style={{ fontSize:13, fontWeight:600 }}>
-                      ${data.personalSpend.toFixed(2)}
-                      {Math.abs(data.personalSpend - data.cardSpend) > 0.01 && (
-                        <span style={{ fontSize:11, color:"#555", fontWeight:400 }}> (${data.cardSpend.toFixed(2)} on card)</span>
-                      )}
-                    </span>
-                  </div>
-
-                  {/* Cashback cap bar */}
-                  {def.cap && (
-                    <div style={{ marginBottom:10 }}>
-                      <div style={{ ...s.row, marginBottom:4 }}>
-                        <span style={{ fontSize:11, color:"#555" }}>Cashback cap</span>
-                        <span style={{ fontSize:11, color: data.capReached ? "#EF4444" : data.cashbackPct > 75 ? "#F97316" : "#666" }}>
-                          ${data.cashback.toFixed(2)} / ${def.cap} {data.capReached ? "· MAXED ⚠️" : `· $${(def.cap - data.cashback).toFixed(2)} left`}
-                        </span>
+                      <div style={{ fontSize: 15, fontWeight: 600 }}>{c.name}</div>
+                      <div style={tiny}>
+                        {c.winddown
+                          ? "Winding down · no new spend"
+                          : `${c.cycleType === "calendar" ? "This month" : shortDate(c.cycleStart) + " → " + shortDate(c.cycleEnd)} · ${c.daysLeft}d left${c.phaseOut ? " · phasing out" : ""}`}
                       </div>
-                      <div style={{ height:6, background:"rgba(255,255,255,0.06)", borderRadius:99, overflow:"hidden" }}>
-                        <div style={{ height:"100%", width:`${data.cashbackPct}%`, background: data.capReached ? "#EF4444" : data.cashbackPct > 75 ? "#F97316" : def.accent, borderRadius:99, transition:"width 0.6s" }} />
+                    </div>
+                    {!c.winddown && (
+                      <div style={{ textAlign: "right" }}>
+                        <div style={{ fontSize: 20, fontWeight: 700, color: "#22C55E" }}>
+                          {c.rewardUnit === "miles" ? Math.round(c.reward).toLocaleString() : fmt2(c.reward)}
+                        </div>
+                        <div style={tiny}>{c.rewardUnit === "miles" ? "miles" : "cashback"}</div>
                       </div>
+                    )}
+                  </div>
+
+                  {!c.winddown && (
+                    <div style={{ ...row, marginBottom: 10, fontSize: 13 }}>
+                      <span style={{ color: "#777" }}>{c.cycleType === "calendar" ? "Spend this month" : "Spend this cycle"}</span>
+                      <b>{fmt2(c.spend)}</b>
                     </div>
                   )}
 
-                  {/* Min spend bar */}
-                  {def.minSpend > 0 && (
-                    <div style={{ marginBottom:10 }}>
-                      <div style={{ ...s.row, marginBottom:4 }}>
-                        <span style={{ fontSize:11, color:"#555" }}>Min spend to unlock bonus</span>
-                        <span style={{ fontSize:11, color: data.minMet ? "#22C55E" : "#666" }}>
-                          ${data.total.toFixed(0)} / ${def.minSpend} {data.minMet ? "✓ Unlocked" : `· $${(def.minSpend - data.total).toFixed(0)} to go`}
+                  {!c.winddown && c.buckets.map((b) => (
+                    <div key={b.id} style={{ marginBottom: 10 }}>
+                      <div style={{ ...row, marginBottom: 4 }}>
+                        <span style={tiny}>{b.label} · {b.rateLabel}</span>
+                        <span style={{ fontSize: 11, color: b.remainingSpend <= 0 ? "#EF4444" : "#888" }}>
+                          {fmt(b.usedSpend)} / {fmt(b.capSpend)} {b.remainingSpend <= 0 ? "· full" : `· ${fmt(b.remainingSpend)} left`}
                         </span>
                       </div>
-                      <div style={{ height:6, background:"rgba(255,255,255,0.06)", borderRadius:99, overflow:"hidden" }}>
-                        <div style={{ height:"100%", width:`${data.spendPct}%`, background: data.minMet ? "#22C55E" : "#F97316", borderRadius:99, transition:"width 0.6s" }} />
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Fixed expense pills */}
-                  <div style={{ display:"flex", gap:5, flexWrap:"wrap", marginTop:6 }}>
-                    {FIXED_EXPENSES.filter(f => f.card === cardName).map(f => (
-                      <span key={f.name} style={{ fontSize:11, padding:"2px 8px", borderRadius:99, background:"rgba(255,255,255,0.05)", color:"#555" }}>
-                        📌 {f.name} ${f.amount}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-            {lastUpdated && <div style={{ textAlign:"center", fontSize:11, color:"#333", marginTop:4 }}>Synced {lastUpdated.toLocaleTimeString("en-SG",{hour:"2-digit",minute:"2-digit"})} · updates every min</div>}
-          </div>
-        )}
-
-        {/* ── STRATEGY TAB ── */}
-        {activeTab === "strategy" && (
-          <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-            <div style={{ fontSize:12, color:"#444", marginBottom:4 }}>Real-time recommendation based on your current cycle spend:</div>
-            {CATEGORIES.map(([cat, emoji]) => {
-              const best = getCardRecommendation(cardData, cat);
-              const def  = CARDS[best.card];
-              return (
-                <div key={cat} style={{ ...s.row, background:"rgba(255,255,255,0.03)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:14, padding:"13px 15px" }}>
-                  <div style={{ display:"flex", alignItems:"center", gap:10 }}>
-                    <span style={{ fontSize:18 }}>{emoji}</span>
-                    <span style={{ fontSize:13, fontWeight:500 }}>{cat}</span>
-                  </div>
-                  <div style={{ padding:"4px 12px", borderRadius:99, fontSize:12, fontWeight:600, background: best.capReached ? "rgba(239,68,68,0.15)" : def.accentDim, color: best.capReached ? "#EF4444" : def.accent, border:`1px solid ${best.capReached ? "rgba(239,68,68,0.3)" : def.accentBorder}` }}>
-                    {best.capReached ? "⚠️ Cap hit → use Citi" : best.card}
-                  </div>
-                </div>
-              );
-            })}
-            <div style={{ height:1, background:"rgba(255,255,255,0.06)", margin:"8px 0" }} />
-            <div style={{ fontSize:11, color:"#444", textTransform:"uppercase", letterSpacing:"0.1em", marginBottom:4 }}>Strategy notes</div>
-            {Object.entries(CARDS).map(([name, def]) => (
-              <div key={name} style={{ background:"rgba(255,255,255,0.02)", border:`1px solid ${def.accentBorder}`, borderRadius:14, padding:"13px 15px" }}>
-                <div style={{ fontSize:13, fontWeight:600, color:def.accent, marginBottom:5 }}>{name}</div>
-                <div style={{ fontSize:12, color:"#666", lineHeight:1.7 }}>{def.strategy}</div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* ── CYCLES & DUES TAB ── */}
-        {activeTab === "cycles" && (
-          <div style={{ display:"flex", flexDirection:"column", gap:12 }}>
-            <div style={{ fontSize:12, color:"#444", marginBottom:4 }}>Your billing cycles and upcoming payment due dates:</div>
-            {Object.entries(cardData).map(([cardName, data]) => {
-              const def = CARDS[cardName];
-              const daysUntilDue = Math.ceil((data.dueDate - now) / (1000*60*60*24));
-              const daysUntilStatement = data.daysLeft;
-              return (
-                <div key={cardName} style={{ ...s.card }}>
-                  <div style={{ position:"absolute", top:0, left:0, right:0, height:3, background:def.accent, borderRadius:"20px 20px 0 0" }} />
-                  <div style={{ fontSize:15, fontWeight:600, marginBottom:14 }}>{cardName}</div>
-
-                  <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:14 }}>
-                    <div style={{ background:"rgba(255,255,255,0.04)", borderRadius:12, padding:"10px 12px" }}>
-                      <div style={{ fontSize:10, color:"#444", textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:4 }}>Cycle</div>
-                      <div style={{ fontSize:13, fontWeight:600 }}>{fmtDate(data.cycleStart)}</div>
-                      <div style={{ fontSize:11, color:"#555" }}>→ {fmtDate(data.cycleEnd)}</div>
-                    </div>
-                    <div style={{ background:"rgba(255,255,255,0.04)", borderRadius:12, padding:"10px 12px" }}>
-                      <div style={{ fontSize:10, color:"#444", textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:4 }}>Days left</div>
-                      <div style={{ fontSize:20, fontWeight:700, color: daysUntilStatement <= 3 ? "#EF4444" : daysUntilStatement <= 7 ? "#F97316" : "#fff" }}>{daysUntilStatement}</div>
-                      <div style={{ fontSize:11, color:"#555" }}>in cycle</div>
-                    </div>
-                  </div>
-
-                  <div style={{ background: daysUntilDue <= 5 ? "rgba(239,68,68,0.08)" : "rgba(255,255,255,0.03)", border:`1px solid ${daysUntilDue <= 5 ? "rgba(239,68,68,0.25)" : "rgba(255,255,255,0.06)"}`, borderRadius:12, padding:"12px 14px" }}>
-                    <div style={{ ...s.row }}>
-                      <div>
-                        <div style={{ fontSize:11, color:"#555", marginBottom:2 }}>Payment due</div>
-                        <div style={{ fontSize:14, fontWeight:600 }}>{fmtDate(data.dueDate)}</div>
-                      </div>
-                      <div style={{ textAlign:"right" }}>
-                        <div style={{ fontSize:22, fontWeight:700, color: daysUntilDue <= 5 ? "#EF4444" : daysUntilDue <= 10 ? "#F97316" : "#22C55E" }}>{daysUntilDue}d</div>
-                        <div style={{ fontSize:11, color:"#555" }}>until due {daysUntilDue <= 5 ? "⚠️" : ""}</div>
-                      </div>
-                    </div>
-                    <div style={{ marginTop:10, ...s.row }}>
-                      <span style={{ fontSize:12, color:"#555" }}>Amount to pay (est.)</span>
-                      <span style={{ fontSize:13, fontWeight:600 }}>${data.cardSpend.toFixed(2)}</span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* ── TRANSACTIONS TAB ── */}
-        {activeTab === "transactions" && (
-          <div style={{ display:"flex", flexDirection:"column", gap:7 }}>
-            <div style={{ fontSize:11, color:"#444", textTransform:"uppercase", letterSpacing:"0.1em", marginBottom:2 }}>Fixed Monthly</div>
-            {FIXED_EXPENSES.map(f => (
-              <div key={f.name} style={{ ...s.row, background:"rgba(255,255,255,0.02)", border:"1px solid rgba(255,255,255,0.06)", borderRadius:12, padding:"11px 14px" }}>
-                <div>
-                  <div style={{ fontSize:13, fontWeight:500 }}>📌 {f.name}</div>
-                  <div style={{ fontSize:11, color:"#444", marginTop:2 }}>{f.card} · {f.category}</div>
-                </div>
-                <div style={{ fontSize:14, fontWeight:600 }}>${f.amount.toFixed(2)}</div>
-              </div>
-            ))}
-
-            <div style={{ fontSize:11, color:"#444", textTransform:"uppercase", letterSpacing:"0.1em", margin:"10px 0 2px" }}>
-              Logged ({expenses.length})
-            </div>
-            {expenses.length === 0 ? (
-              <div style={{ textAlign:"center", padding:"28px 0", color:"#333", fontSize:13 }}>
-                No expenses logged yet.<br/>
-                <span style={{ fontSize:12, display:"block", marginTop:6 }}>Tap your home screen widget to add one!</span>
-              </div>
-            ) : (
-              [...expenses].reverse().map((e, i) => {
-                const def = CARDS[e.card];
-                const amt = parseFloat(e.amount) || 0;
-                const shareRaw = parseFloat(e.personalShare);
-                const share = isNaN(shareRaw) || shareRaw <= 0 ? amt : shareRaw;
-                const isSplit = e.splitLabel && e.splitLabel !== "Self";
-                const needsReview = e.category === "Needs Review";
-                return (
-                  <div key={i} style={{ ...s.row, background: needsReview ? "rgba(249,115,22,0.06)" : "rgba(255,255,255,0.02)", border: needsReview ? "1px solid rgba(249,115,22,0.25)" : "1px solid rgba(255,255,255,0.06)", borderRadius:12, padding:"11px 14px" }}>
-                    <div>
-                      <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" }}>
-                        <span style={{ fontSize:13, fontWeight:500, color: needsReview ? "#F97316" : "#fff" }}>
-                          {needsReview ? "❓ Needs Review" : (e.category || "Other")}
-                        </span>
-                        {def && <span style={{ fontSize:10, padding:"1px 7px", borderRadius:99, background:def.accentDim, color:def.accent }}>{e.card}</span>}
-                        {isSplit && <span style={{ fontSize:10, padding:"1px 7px", borderRadius:99, background:"rgba(255,255,255,0.06)", color:"#aaa" }}>👥 {e.splitLabel}</span>}
-                      </div>
-                      <div style={{ fontSize:11, color:"#444", marginTop:2 }}>{e.date}{e.notes ? ` · ${e.notes}` : ""}</div>
-                      {isSplit && (
-                        <div style={{ fontSize:11, color:"#F97316", marginTop:2 }}>Your share ${share.toFixed(2)} of ${amt.toFixed(2)}</div>
-                      )}
-                    </div>
-                    <div style={{ fontSize:14, fontWeight:600, textAlign:"right" }}>
-                      ${amt.toFixed(2)}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* ── BREAKDOWN TAB ── */}
-        {activeTab === "breakdown" && (() => {
-          const catTotals = {};
-          const catCards  = {};
-          for (const [cat] of BREAKDOWN_CATEGORIES) { catTotals[cat] = 0; catCards[cat] = {}; }
-
-          for (const f of FIXED_EXPENSES) {
-            const cat = f.category || "Other";
-            catTotals[cat] = (catTotals[cat] || 0) + f.amount;
-            catCards[cat]  = catCards[cat] || {};
-            catCards[cat][f.card] = (catCards[cat][f.card] || 0) + f.amount;
-          }
-
-          for (const e of expenses) {
-            const cycle = getCycleForCard(e.card, now);
-            if (!isInCycle(e.date, cycle.cycleStart, cycle.cycleEnd)) continue;
-            const cat = e.category || "Other";
-            const amt = parseFloat(e.amount) || 0;
-            const shareRaw = parseFloat(e.personalShare);
-            const share = isNaN(shareRaw) || shareRaw <= 0 ? amt : shareRaw;
-            catTotals[cat] = (catTotals[cat] || 0) + share;
-            catCards[cat]  = catCards[cat] || {};
-            catCards[cat][e.card] = (catCards[cat][e.card] || 0) + share;
-          }
-
-          const grandTotal = Object.values(catTotals).reduce((s, v) => s + v, 0);
-          const sorted = BREAKDOWN_CATEGORIES.map(([cat, emoji]) => ({ cat, emoji, total: catTotals[cat] || 0, cards: catCards[cat] || {} }))
-            .filter(c => c.total > 0).sort((a, b) => b.total - a.total);
-          const maxVal = sorted[0]?.total || 1;
-
-          return (
-            <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-              <div style={{ fontSize:12, color:"#444", marginBottom:4 }}>All spend within current billing cycles, grouped by category:</div>
-
-              <div style={{ background:"rgba(255,255,255,0.03)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:20, padding:"16px 18px", marginBottom:4 }}>
-                <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:8 }}>
-                  {sorted.slice(0,6).map(({ cat, emoji, total }) => (
-                    <div key={cat} style={{ textAlign:"center", padding:"10px 6px", background:"rgba(255,255,255,0.03)", borderRadius:12 }}>
-                      <div style={{ fontSize:20, marginBottom:4 }}>{emoji}</div>
-                      <div style={{ fontSize:13, fontWeight:600 }}>${total.toFixed(0)}</div>
-                      <div style={{ fontSize:10, color:"#555", marginTop:2 }}>{grandTotal > 0 ? ((total/grandTotal)*100).toFixed(0) : 0}%</div>
+                      <Bar pct={(b.usedSpend / b.capSpend) * 100} color={b.remainingSpend <= 0 ? "#EF4444" : accent} />
                     </div>
                   ))}
+
+                  {!c.winddown && c.minSpend && (
+                    <div style={{ marginBottom: 10 }}>
+                      <div style={{ ...row, marginBottom: 4 }}>
+                        <span style={tiny}>Min spend to unlock bonus</span>
+                        <span style={{ fontSize: 11, color: c.minSpend.met ? "#22C55E" : "#F97316" }}>
+                          {fmt(c.minSpend.spend)} / {fmt(c.minSpend.required)} {c.minSpend.met ? "· unlocked" : `· ${fmt(c.minSpend.required - c.minSpend.spend)} to go`}
+                        </span>
+                      </div>
+                      <Bar pct={(c.minSpend.spend / c.minSpend.required) * 100} color={c.minSpend.met ? "#22C55E" : "#F97316"} />
+                    </div>
+                  )}
+
+                  <div style={{ ...row, fontSize: 12, marginTop: 4, color: nb ? dueColor(nb.daysToDue) : "#22C55E" }}>
+                    <span>{nb ? `Bill ${shortDate(nb.dueDate)}` : "Bill paid ✓"}</span>
+                    <span>{nb ? dueText(nb.daysToDue) : ""}</span>
+                  </div>
+                  {!c.winddown && <div style={{ ...tiny, marginTop: 2 }}>Next statement {shortDate(c.nextStatement)}</div>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {tab === "bills" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={tiny}>Tick a bill once you've paid it. Amounts can be typed into the Bills tab of your sheet.</div>
+            {bills.length === 0 && <div style={{ ...tiny, textAlign: "center", padding: 24 }}>No bills yet.</div>}
+            {bills.map((b) => (
+              <div key={b.id} onClick={() => togglePaid(b)} style={{ ...box, ...row, padding: "13px 14px", opacity: b.paid ? 0.55 : 1, cursor: "pointer", borderColor: !b.paid && b.daysToDue <= 3 ? "rgba(239,68,68,0.4)" : "rgba(255,255,255,0.08)" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <div style={{ width: 24, height: 24, borderRadius: 7, border: "2px solid " + (b.paid ? "#22C55E" : "#555"), background: b.paid ? "#22C55E" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", color: "#000", fontSize: 15, fontWeight: 700 }}>
+                    {b.paid ? "✓" : ""}
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 500, textDecoration: b.paid ? "line-through" : "none" }}>{b.card}</div>
+                    <div style={tiny}>Statement {shortDate(b.statementDate)}{b.amount > 0 ? ` · ${fmt2(b.amount)}` : ""}</div>
+                  </div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{shortDate(b.dueDate)}</div>
+                  <div style={{ fontSize: 11, color: b.paid ? "#22C55E" : dueColor(b.daysToDue) }}>{b.paid ? `paid ${shortDate(b.paidOn)}` : dueText(b.daysToDue)}</div>
                 </div>
               </div>
+            ))}
+          </div>
+        )}
 
-              {sorted.map(({ cat, emoji, total, cards }) => {
-                const pct = grandTotal > 0 ? (total / grandTotal) * 100 : 0;
-                const barPct = (total / maxVal) * 100;
-                return (
-                  <div key={cat} style={{ background:"rgba(255,255,255,0.03)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:16, padding:"14px 16px" }}>
-                    <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8 }}>
-                      <div style={{ display:"flex", alignItems:"center", gap:8 }}>
-                        <span style={{ fontSize:18 }}>{emoji}</span>
-                        <span style={{ fontSize:14, fontWeight:500 }}>{cat}</span>
-                      </div>
-                      <div style={{ textAlign:"right" }}>
-                        <span style={{ fontSize:14, fontWeight:700 }}>${total.toFixed(2)}</span>
-                        <span style={{ fontSize:11, color:"#555", marginLeft:6 }}>{pct.toFixed(1)}%</span>
-                      </div>
-                    </div>
-                    <div style={{ height:6, background:"rgba(255,255,255,0.05)", borderRadius:99, marginBottom:8, overflow:"hidden" }}>
-                      <div style={{ height:"100%", width:`${barPct}%`, background:"linear-gradient(90deg,#3B82F6,#22C55E)", borderRadius:99, transition:"width 0.6s" }} />
-                    </div>
-                    <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
-                      {Object.entries(cards).map(([card, amt]) => {
-                        const def = CARDS[card];
-                        return (
-                          <span key={card} style={{ fontSize:11, padding:"2px 9px", borderRadius:99, background: def ? def.accentDim : "rgba(255,255,255,0.05)", color: def ? def.accent : "#666", border:`1px solid ${def ? def.accentBorder : "rgba(255,255,255,0.1)"}` }}>
-                            {card.split(" ")[0]} ${amt.toFixed(0)}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-
-              {sorted.length === 0 && (
-                <div style={{ textAlign:"center", padding:"30px 0", color:"#444", fontSize:13 }}>No spending data yet for this cycle.</div>
-              )}
-
-              <div style={{ background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.08)", borderRadius:14, padding:"13px 16px", display:"flex", justifyContent:"space-between", marginTop:4 }}>
-                <span style={{ fontSize:14, fontWeight:500 }}>Total this cycle</span>
-                <span style={{ fontSize:14, fontWeight:700 }}>${grandTotal.toFixed(2)}</span>
-              </div>
+        {tab === "spending" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", gap: 6, marginBottom: 4 }}>
+              {[["full", "Full card spend"], ["share", "My share"]].map(([id, label]) => (
+                <button key={id} onClick={() => setView(id)} style={{ padding: "6px 14px", borderRadius: 99, fontSize: 12, border: "1px solid rgba(255,255,255,0.12)", background: view === id ? "#fff" : "transparent", color: view === id ? "#000" : "#888" }}>{label}</button>
+              ))}
             </div>
-          );
-        })()}
-      </div>
+            {cats.length === 0 && <div style={{ ...tiny, textAlign: "center", padding: 24 }}>No spend logged this month yet.</div>}
+            {cats.map((c) => (
+              <div key={c.name} style={box}>
+                <div style={{ ...row, marginBottom: 8 }}>
+                  <span style={{ fontSize: 14 }}>{CAT_ICONS[c.name] || "💳"} {c.name}</span>
+                  <span style={{ fontSize: 14, fontWeight: 700 }}>{fmt2(c.value)} <span style={{ ...tiny, marginLeft: 4 }}>{((c.value / catTotal) * 100).toFixed(0)}%</span></span>
+                </div>
+                <Bar pct={(c.value / cats[0].value) * 100} color="linear-gradient(90deg,#3B82F6,#22C55E)" />
+              </div>
+            ))}
+            {cats.length > 0 && <div style={{ ...box, ...row, fontSize: 14 }}><span>Total this month</span><b>{fmt2(catTotal)}</b></div>}
+          </div>
+        )}
 
-      <div style={{ position:"fixed", bottom:0, left:0, right:0, zIndex:10, background:"linear-gradient(to top, #080810 60%, transparent)", padding:"16px", textAlign:"center", fontSize:11, color:"#2a2a3a" }}>
-        Bookmark this page · syncs from your Google Sheet every minute
+        {tab === "recent" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {(data?.recent || []).map((r) => (
+              <div key={r.id + r.date + r.amount} style={{ ...box, ...row, padding: "11px 14px" }}>
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 500, color: r.category === "Uncategorised" ? "#FDBA74" : "#fff" }}>
+                    {CAT_ICONS[r.category] || "💳"} {r.merchant || r.category}
+                  </div>
+                  <div style={tiny}>{shortDate(r.date)} · {r.category} · {r.card}{r.split && r.split !== "Self" ? ` · 👥 ${r.split}` : ""}</div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{fmt2(r.amount)}</div>
+                  {r.split && r.split !== "Self" && <div style={tiny}>your share {fmt2(r.share)}</div>}
+                </div>
+              </div>
+            ))}
+            {data && data.recent.length === 0 && <div style={{ ...tiny, textAlign: "center", padding: 24 }}>Nothing logged yet.</div>}
+          </div>
+        )}
       </div>
     </div>
   );
