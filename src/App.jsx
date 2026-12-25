@@ -74,7 +74,7 @@ export default function Dashboard() {
 
   const cards = data?.cards || [];
   const bills = data?.bills || [];
-  const urgent = bills.filter((b) => !b.paid && b.daysToDue <= 7);
+  const urgent = bills.filter((b) => !b.paid && b.daysToDue <= 30);
   const cats = Object.entries(data?.categories || {})
     .map(([name, v]) => ({ name, value: v[view] }))
     .filter((c) => c.value > 0)
@@ -107,7 +107,7 @@ export default function Dashboard() {
 
         {urgent.length > 0 && (
           <div style={{ ...box, borderColor: "rgba(239,68,68,0.35)", marginBottom: 12 }}>
-            <div style={{ fontSize: 12, color: "#F87171", marginBottom: 6 }}>💳 Bills to pay</div>
+            <div style={{ fontSize: 12, color: "#F87171", marginBottom: 6 }}>💳 Bills to pay (next 30 days)</div>
             {urgent.map((b) => (
               <div key={b.id} style={{ ...row, fontSize: 13, marginBottom: 2 }}>
                 <span>{b.card}</span>
@@ -155,10 +155,8 @@ export default function Dashboard() {
                     </div>
                     {!c.winddown && (
                       <div style={{ textAlign: "right" }}>
-                        <div style={{ fontSize: 20, fontWeight: 700, color: "#22C55E" }}>
-                          {c.rewardUnit === "miles" ? Math.round(c.reward).toLocaleString() : fmt2(c.reward)}
-                        </div>
-                        <div style={tiny}>{c.rewardUnit === "miles" ? "miles" : "cashback"}</div>
+                        <div style={{ fontSize: 20, fontWeight: 700 }}>{c.daysLeft}d</div>
+                        <div style={tiny}>left</div>
                       </div>
                     )}
                   </div>
